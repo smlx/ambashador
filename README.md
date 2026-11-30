@@ -68,20 +68,13 @@ modes. Claude Code still applies its own permission rules.
 
 ## Philosophy
 
-In Crush, the allowlist permits some file operations. Commands not approved by
-the hook fall through to Crush's normal permission flow.
+In Crush, Ambashador auto-approves selected shell commands, including common
+file operations, Git inspection, and reading local archives, binaries, and
+manual pages. Approval depends on the command and its arguments, not just the
+program name. Anything outside the [allowlist](internal/hook/validate.go) falls
+through to Crush's normal permission flow.
 
-Auto-approved Git commands are rewritten with `-c core.fsmonitor=false` so that Git does not run a configured filesystem monitor. This requires Git 2.36 or later; older versions may interpret `false` as a hook path. This override does not disable other Git helpers.
-
-Archive inspection is auto-approved for `tar -tzf` to list a literal local archive and `tar -xOzf` to stream one literal member from a literal local archive. The hook clears `TAR_OPTIONS` for both forms. Shell loops and commands with variable arguments still require approval.
-
-Binary inspection is auto-approved for GNU `strings` raw scanning and GNU
-`readelf` symbol-table output on literal file paths. The hook adds `-a` for
-`strings` and `-wN` for `readelf` when needed to enforce raw scanning and disable
-separate debug-file lookup. `strings` accepts `-t` with `o`, `d`, or `x` and
-`-n` with a decimal length from 1 to 65535. `readelf -Ws` and equivalent
-symbol-table and wide-output flags are supported. Response files, globs,
-and flags that select other inspection modes require approval.
-
-`man -P cat` is auto-approved for one literal manual page with an optional
-section. Other explicit pager commands still require approval.
+Some commands are rewritten to limit side effects, such as ignoring tar's
+environment defaults or disabling separate debug-file lookup. Git rewrites
+disable the filesystem monitor, not other Git helpers, and require Git 2.36 or
+later.

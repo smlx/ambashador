@@ -869,18 +869,19 @@ func validateStrings(words []string) Decision {
 
 func validateReadelf(words []string) Decision {
 	args := words[1:]
-	var showSymbols bool
+	var hasInspectionMode bool
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "-wN", "-W", "--wide":
-		case "-Ws", "-sW", "-s", "--syms", "--symbols", "--dyn-syms":
-			showSymbols = true
+		case "-Ws", "-sW", "-s", "--syms", "--symbols", "--dyn-syms",
+			"-d", "--dynamic":
+			hasInspectionMode = true
 		default:
 			return Prompt("")
 		}
 		args = args[1:]
 	}
-	if !showSymbols || !validFileOperands(args) {
+	if !hasInspectionMode || !validFileOperands(args) {
 		return Prompt("")
 	}
 	return Allow()
