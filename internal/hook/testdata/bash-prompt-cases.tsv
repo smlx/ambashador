@@ -224,7 +224,14 @@ deny	strings ./prog*
 deny	strings -a -
 deny	strings -a "$file"
 rewrite	readelf -Ws ./program | rg 'symbol@'	readelf -wN -Ws ./program | rg 'symbol@'
+rewrite	readelf -d ./program | rg NEEDED	readelf -wN -d ./program | rg NEEDED
+rewrite	readelf --dynamic ./program	readelf -wN --dynamic ./program
 allow	readelf -wN -W --dyn-syms ./program
+allow	readelf -wN -d ./program
+deny	readelf -d
+deny	readelf -d @options.txt
+deny	readelf --dynamic ./prog*
+deny	readelf -d -wK ./program
 deny	readelf -Ws
 deny	readelf -W ./program
 deny	readelf -Ws @options.txt
