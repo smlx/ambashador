@@ -2,6 +2,7 @@ package hook
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -23,9 +24,11 @@ var commandValidators = map[string]CommandValidator{
 	"nm":      validateNm,
 	"objdump": validateObjdump,
 	"printf":  validatePrintf,
+	"readelf": validateReadelf,
 	"rg":      validateRg,
 	"sed":     validateSed,
 	"set":     validateSet,
+	"strings": validateStrings,
 	"tar":     validateTar,
 	"test":    validateTest,
 }
@@ -67,11 +70,13 @@ var allowedCommands = map[string]bool{
 	"objdump":       true,
 	"printf":        true,
 	"pwd":           true,
+	"readelf":       true,
 	"rg":            true,
 	"sed":           true,
 	"set":           true,
 	"sha1sum":       true,
 	"sort":          true,
+	"strings":       true,
 	"tail":          true,
 	"tar":           true,
 	"tee":           true,
@@ -331,6 +336,16 @@ func rewriteCommand(cmd string, file *syntax.File) string {
 			}
 		case "tar":
 			insert(call.Args[0].Pos(), "TAR_OPTIONS='' ")
+		case "strings":
+			first, _ := extractStaticWord(call.Args[1])
+			if first != "-a" && first != "--all" {
+				insert(call.Args[1].Pos(), "-a ")
+			}
+		case "readelf":
+			first, _ := extractStaticWord(call.Args[1])
+			if first != "-wN" {
+				insert(call.Args[1].Pos(), "-wN ")
+			}
 		}
 		return false
 	})
@@ -795,7 +810,17 @@ func validateTar(words []string) Decision {
 	default:
 		return Prompt("")
 	}
-	for _, path := range words[2:] {
+	if !validFileOperands(words[2:]) {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+func validFileOperands(paths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	for _, path := range paths {
 		if path == "" || strings.HasPrefix(path, "-") ||
 			strings.ContainsFunc(path, func(char rune) bool {
 				switch {
@@ -806,8 +831,57 @@ func validateTar(words []string) Decision {
 					return true
 				}
 			}) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateStrings(words []string) Decision {
+	args := words[1:]
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		flag := args[0]
+		args = args[1:]
+		switch flag {
+		case "-a", "--all":
+		case "-t", "-n":
+			if len(args) == 0 {
+				return Prompt("")
+			}
+			value := args[0]
+			args = args[1:]
+			if flag == "-t" {
+				if value != "o" && value != "d" && value != "x" {
+					return Prompt("")
+				}
+			} else if size, err := strconv.ParseUint(value, 10, 16); err != nil || size == 0 {
+				return Prompt("")
+			}
+		default:
 			return Prompt("")
 		}
+	}
+	if !validFileOperands(args) {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+func validateReadelf(words []string) Decision {
+	args := words[1:]
+	var showSymbols bool
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "-wN", "-W", "--wide":
+		case "-Ws", "-sW", "-s", "--syms", "--symbols", "--dyn-syms":
+			showSymbols = true
+		default:
+			return Prompt("")
+		}
+		args = args[1:]
+	}
+	if !showSymbols || !validFileOperands(args) {
+		return Prompt("")
 	}
 	return Allow()
 }
@@ -833,11 +907,20 @@ func isSectionArg(arg string) bool {
 // validateMan verifies man arguments against an allowlist of flags, sections,
 // and safe page names.
 func validateMan(words []string) Decision {
-	if len(words) < 2 {
-		return Prompt("")
+	args := words[1:]
+	if len(args) >= 2 && args[0] == "-P" && args[1] == "cat" {
+		pages := args[2:]
+		if len(pages) == 2 && isSectionArg(pages[0]) {
+			pages = pages[1:]
+		}
+		if len(pages) != 1 || !validFileOperands(pages) ||
+			strings.Contains(pages[0], "/") || isSectionArg(pages[0]) {
+			return Prompt("")
+		}
+		return Allow()
 	}
 	hasTarget := false
-	for _, word := range words[1:] {
+	for _, word := range args {
 		if strings.HasPrefix(word, "-") {
 			if !allowedManFlags[word] {
 				return Prompt("")

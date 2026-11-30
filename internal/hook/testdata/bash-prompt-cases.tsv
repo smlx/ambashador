@@ -164,7 +164,15 @@ allow	man -k printf
 allow	man -f printf
 allow	man -w ls
 allow	man --regex '.*'
+allow	man -P cat 5 systemd.exec
+allow	man -P cat systemd.exec 2>/dev/null | rg -n -A 10 '^     SupplementaryGroups='
 deny	man
+deny	man -P cat
+deny	man -P cat '*'
+deny	man -P cat -l page.1
+deny	man -P cat ./page.1
+deny	man -P cat --pager=sh ls
+deny	man -P 'cat -n' ls
 deny	man -P /bin/sh ls
 deny	man --pager=sh ls
 deny	man -H /bin/sh ls
@@ -199,6 +207,35 @@ deny	objdump @options.txt
 deny	objdump --dwarf=follow-links main.o
 deny	objdump -WK main.o
 deny	objdump --demangle=unknown main.o
+rewrite	strings -t x -n 4 ./program | rg '\.sock$'	strings -a -t x -n 4 ./program | rg '\.sock$'
+allow	strings -a -n 1 ./program
+allow	strings --all -t d ./program ./other-program
+deny	strings
+deny	strings -n 4
+deny	strings -n 0 ./program
+deny	strings -n 65536 ./program
+deny	strings -t y ./program
+deny	strings -d ./program
+deny	strings -T plugin ./program
+deny	strings ./program --target=plugin
+deny	strings @options.txt
+deny	strings -n @options.txt ./program
+deny	strings ./prog*
+deny	strings -a -
+deny	strings -a "$file"
+rewrite	readelf -Ws ./program | rg 'symbol@'	readelf -wN -Ws ./program | rg 'symbol@'
+allow	readelf -wN -W --dyn-syms ./program
+deny	readelf -Ws
+deny	readelf -W ./program
+deny	readelf -Ws @options.txt
+deny	readelf -Ws ./program -P
+deny	readelf -wK -Ws ./program
+deny	readelf -wNK -Ws ./program
+deny	readelf --debug-dump=follow-links -Ws ./program
+deny	readelf -Ws ./prog*
+deny	readelf -Ws "$file"
+deny	cat ./program | strings -a ./program
+rewrite	strings -t x -n 4 ./program | rg 'socket'; objdump -d ./program | rg 'call' | sed --sandbox -n '1,35p'; readelf -Ws ./program | rg 'symbol@'; man -P cat systemd.exec 2>/dev/null | rg -n -A 10 'SupplementaryGroups='	strings -a -t x -n 4 ./program | rg 'socket'; objdump -d ./program | rg 'call' | sed --sandbox -n '1,35p'; readelf -wN -Ws ./program | rg 'symbol@'; man -P cat systemd.exec 2>/dev/null | rg -n -A 10 'SupplementaryGroups='
 allow	sed --sandbox -n 1p f > out
 explain	sed -i s/a/b/ f
 explain	sed w out f
