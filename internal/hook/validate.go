@@ -28,6 +28,7 @@ var commandValidators = map[string]CommandValidator{
 	"rg":      validateRg,
 	"sed":     validateSed,
 	"set":     validateSet,
+	"stat":    validateStat,
 	"strings": validateStrings,
 	"tar":     validateTar,
 	"test":    validateTest,
@@ -76,6 +77,7 @@ var allowedCommands = map[string]bool{
 	"set":           true,
 	"sha1sum":       true,
 	"sort":          true,
+	"stat":          true,
 	"strings":       true,
 	"tail":          true,
 	"tar":           true,
@@ -791,11 +793,23 @@ func validateSet(words []string) Decision {
 	return Allow()
 }
 
-func validateTest(words []string) Decision {
-	if len(words) != 3 {
+func validateStat(words []string) Decision {
+	if len(words) < 4 || words[1] != "-Lc" || words[2] != "%F %a %n" ||
+		!validFileOperands(words[3:]) {
 		return Prompt("")
 	}
-	switch words[1] {
+	return Allow()
+}
+
+func validateTest(words []string) Decision {
+	args := words[1:]
+	if len(args) == 3 && args[0] == "!" && validFileOperands(args[2:]) {
+		args = args[1:]
+	}
+	if len(args) != 2 {
+		return Prompt("")
+	}
+	switch args[0] {
 	case "-d", "-e", "-f", "-L", "-r", "-s", "-w", "-x":
 		return Allow()
 	default:

@@ -45,7 +45,22 @@ allow	sort f
 allow	sort -r f
 allow	sort -u f
 allow	sha1sum /tmp/lagoon-graphql-{ws-5.16.0,sse-2.5.4}-review.tgz
+allow	stat -Lc '%F %a %n' /run/example.conf /proc/123/root/etc/example.conf
+deny	stat -Lc '%F %a %n'
+deny	stat -Lc '%F %a %n' ./conf*
+deny	stat -Lc '%F %a %n' "$file"
+deny	stat -Lc '%F %a %n' ./file --cached=never
+deny	stat -Lc '%F %a' ./file
+deny	stat --printf '%F %a %n' ./file
 allow	test -d node_modules
+allow	test ! -e README.md && test -f cato-dns.conf.example
+allow	test ! -L ./link
+deny	test ! -e
+deny	test ! ! -e README.md
+deny	test ! -v 'values[0]'
+deny	test ! -e "$file"
+deny	test ! -e *.md
+deny	test ! -e README.md -a -f example.conf
 allow	printf '%% %s' example
 allow	set -- one two
 deny	set -x
