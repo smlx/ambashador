@@ -645,26 +645,82 @@ func extractStaticWord(w *syntax.Word) (string, bool) {
 	return b.String(), true
 }
 
+// isExitStatusParam checks whether a word is an exact `$?` (or `"$?"`) exit
+// status parameter expansion without modifiers or surrounding text.
+func isExitStatusParam(w *syntax.Word) bool {
+	if w == nil || len(w.Parts) != 1 {
+		return false
+	}
+	part := w.Parts[0]
+	if dq, ok := part.(*syntax.DblQuoted); ok {
+		if dq.Dollar || len(dq.Parts) != 1 {
+			return false
+		}
+		part = dq.Parts[0]
+	}
+	pe, ok := part.(*syntax.ParamExp)
+	if !ok {
+		return false
+	}
+	return !pe.Excl && !pe.Length && !pe.Width && !pe.IsSet &&
+		pe.Flags == nil && pe.NestedParam == nil && pe.Index == nil &&
+		len(pe.Modifiers) == 0 && pe.Slice == nil && pe.Repl == nil &&
+		pe.Names == 0 && pe.Exp == nil &&
+		pe.Param != nil && pe.Param.Value == "?"
+}
+
+// checkTestExitStatus validates `test $? <op> <n>` (and `test ! $? <op> <n>`)
+// integer exit status comparisons.
+func checkTestExitStatus(args []*syntax.Word) Decision {
+	if len(args) == 4 {
+		op, ok := extractStaticWord(args[0])
+		if !ok || op != "!" {
+			return Prompt("")
+		}
+		args = args[1:]
+	}
+	if len(args) != 3 || !isExitStatusParam(args[0]) {
+		return Prompt("")
+	}
+	op, ok := extractStaticWord(args[1])
+	if !ok {
+		return Prompt("")
+	}
+	switch op {
+	case "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
+	default:
+		return Prompt("")
+	}
+	rhs, ok := extractStaticWord(args[2])
+	if !ok {
+		return Prompt("")
+	}
+	if _, err := strconv.ParseUint(rhs, 10, 8); err != nil {
+		return Prompt("")
+	}
+	return Allow()
+}
+
 // checkCall inspects an individual command invocation against the specified
 // allowlist and any command-specific validation rules.
 func checkCall(call *syntax.CallExpr, allowlist map[string]bool) Decision {
-	if len(call.Assigns) > 0 {
+	if len(call.Assigns) > 0 || len(call.Args) == 0 {
 		return Prompt("")
 	}
-	var words []string
-	for _, w := range call.Args {
+	cmdName, ok := extractStaticWord(call.Args[0])
+	if !ok || !allowlist[cmdName] {
+		return Prompt("")
+	}
+	if cmdName == "test" && checkTestExitStatus(call.Args[1:]).IsAllowed() {
+		return Allow()
+	}
+	words := []string{cmdName}
+	for _, w := range call.Args[1:] {
 		lit, ok := extractStaticWord(w)
 		if !ok {
 			return Prompt("")
 		}
 		words = append(words, lit)
-	}
-	if len(words) == 0 {
-		return Prompt("")
-	}
-	cmdName := words[0]
-	if !allowlist[cmdName] {
-		return Prompt("")
 	}
 	if validator, ok := commandValidators[cmdName]; ok {
 		return validator(words)
@@ -793,9 +849,35 @@ func validateSet(words []string) Decision {
 	return Allow()
 }
 
+// validateStat verifies stat arguments against an allowlist of read-only flags
+// and safe file operands.
 func validateStat(words []string) Decision {
-	if len(words) < 4 || words[1] != "-Lc" || words[2] != "%F %a %n" ||
-		!validFileOperands(words[3:]) {
+	args := words[1:]
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		flag := args[0]
+		args = args[1:]
+		switch {
+		case flag == "-L", flag == "--dereference",
+			flag == "-f", flag == "--file-system",
+			flag == "-t", flag == "--terse":
+		case flag == "-c", flag == "-Lc", flag == "--format", flag == "--printf":
+			if len(args) == 0 || args[0] == "" {
+				return Prompt("")
+			}
+			args = args[1:]
+		case strings.HasPrefix(flag, "--format="):
+			if strings.TrimPrefix(flag, "--format=") == "" {
+				return Prompt("")
+			}
+		case strings.HasPrefix(flag, "--printf="):
+			if strings.TrimPrefix(flag, "--printf=") == "" {
+				return Prompt("")
+			}
+		default:
+			return Prompt("")
+		}
+	}
+	if !validFileOperands(args) {
 		return Prompt("")
 	}
 	return Allow()

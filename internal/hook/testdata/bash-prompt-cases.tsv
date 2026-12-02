@@ -44,17 +44,33 @@ allow	uniq f
 allow	sort f
 allow	sort -r f
 allow	sort -u f
-allow	sha1sum /tmp/lagoon-graphql-{ws-5.16.0,sse-2.5.4}-review.tgz
+allow	sha1sum /tmp/example-{foo-1.0.0,bar-2.0.0}-archive.tgz
+allow	stat ./file
 allow	stat -Lc '%F %a %n' /run/example.conf /proc/123/root/etc/example.conf
+allow	stat -Lc '%F %a' ./file
+allow	stat --printf '%F %a %n' ./file
+allow	stat --format='%s %n' ./file
+allow	stat -L --printf='%n' ./file
+deny	stat
 deny	stat -Lc '%F %a %n'
 deny	stat -Lc '%F %a %n' ./conf*
 deny	stat -Lc '%F %a %n' "$file"
 deny	stat -Lc '%F %a %n' ./file --cached=never
-deny	stat -Lc '%F %a' ./file
-deny	stat --printf '%F %a %n' ./file
+deny	stat --cached=never ./file
+deny	stat --printf= ./file
+deny	stat --format= ./file
+deny	stat -c
 allow	test -d node_modules
-allow	test ! -e README.md && test -f cato-dns.conf.example
+allow	test ! -e README.md && test -f example.conf.sample
 allow	test ! -L ./link
+allow	test $? -le 1
+allow	test "$?" -eq 0
+allow	test ! $? -gt 1
+deny	test $? -le 256
+deny	test $? -le -1
+deny	test $? = 0
+deny	test $? -le "$n"
+deny	test ${?:+1} -le 1
 deny	test ! -e
 deny	test ! ! -e README.md
 deny	test ! -v 'values[0]'
