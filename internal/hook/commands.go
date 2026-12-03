@@ -1,0 +1,506 @@
+package hook
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// SedSandboxAdvice is context advice provided when sed is run without sandbox.
+const SedSandboxAdvice = `Use the --sandbox flag when calling "sed": "sed --sandbox ..."`
+
+// commandSpec defines the allowlist policy, argument validator, and optional
+// rewriter for a single command.
+type commandSpec struct {
+	filter   bool
+	flags    *flagSpec
+	validate func(call *syntax.CallExpr, words []string) Decision
+	rawCall  bool
+	rewrite  func(call *syntax.CallExpr, insert func(syntax.Pos, string))
+}
+
+var (
+	radixCheck    = oneOf("d", "o", "x")
+	demangleCheck = oneOf(
+		"none", "auto", "gnu-v3", "java", "gnat", "dlang", "rust",
+	)
+	nmFormatCheck = oneOf("bsd", "sysv", "posix", "just-symbols")
+)
+
+var (
+	disallowedFindFlags = flagSet(
+		"-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls",
+	)
+	allowedGitSubcommands = flagSet(
+		"diff grep ls-files remote show status log",
+	)
+	disallowedGitGrepFlags = flagSet("--textconv")
+	disallowedGitLogFlags  = flagSet("--ext-diff --textconv")
+)
+
+var (
+	statFlags = &flagSpec{
+		boolFlags: flagSet(
+			"-L --dereference -f --file-system -t --terse",
+		),
+		valueFlags: map[string]valueFlag{
+			"-c":       {separate: true, check: nonEmpty},
+			"-Lc":      {separate: true, check: nonEmpty},
+			"--format": {separate: true, equals: true, check: nonEmpty},
+			"--printf": {separate: true, equals: true, check: nonEmpty},
+		},
+		flagsFirst: true,
+		operands:   validFileOperands,
+	}
+
+	stringsFlags = &flagSpec{
+		boolFlags: flagSet("-a --all"),
+		valueFlags: map[string]valueFlag{
+			"-t": {separate: true, check: radixCheck},
+			"-n": {separate: true, check: uint16NonZero},
+		},
+		flagsFirst:   true,
+		rejectAtFile: true,
+		operands:     validFileOperands,
+	}
+
+	readelfFlags = &flagSpec{
+		boolFlags: flagSet("-wN -W --wide"),
+		modeFlags: flagSet(
+			"-Ws -sW -s --syms --symbols --dyn-syms -d --dynamic",
+		),
+		flagsFirst:   true,
+		rejectAtFile: true,
+		operands:     validFileOperands,
+	}
+
+	manFlags = &flagSpec{
+		boolFlags: flagSet(
+			"-a --all -d --debug -D --default -f --whatis " +
+				"-k --apropos -K --global-apropos -w --where " +
+				"--path --location -W --where-cat --location-cat " +
+				"-i --ignore-case -I --match-case -u --update " +
+				"--regex --wildcard --names-only --no-subpages " +
+				"--no-hyphenation --nh --no-justification --nj " +
+				"-7 --ascii -? --help --usage -V --version",
+		),
+		operands: validManOperands,
+	}
+
+	nmFlags = &flagSpec{
+		boolFlags: flagSet(
+			"-a --debug-syms -A --print-file-name -B -C " +
+				"--demangle --no-demangle --recurse-limit " +
+				"--no-recurse-limit -D --dynamic -g --extern-only " +
+				"-j --just-symbols -l --line-numbers -n --numeric-sort " +
+				"-o -p --no-sort -P --portability -r --reverse-sort " +
+				"-S --print-size -s --print-armap --quiet --size-sort " +
+				"--special-syms --synthetic -u --undefined-only " +
+				"-U --defined-only -W --no-weak " +
+				"--without-symbol-versions -h --help -V --version",
+		),
+		valueFlags: map[string]valueFlag{
+			"-f":         {separate: true, check: nmFormatCheck},
+			"--format":   {equals: true, check: nmFormatCheck},
+			"-t":         {separate: true, check: radixCheck},
+			"--radix":    {equals: true, check: radixCheck},
+			"--demangle": {equals: true, check: demangleCheck},
+		},
+		rejectAtFile: true,
+		operands:     validFileOperands,
+	}
+
+	objdumpFlags = &flagSpec{
+		boolFlags: flagSet(
+			"-a --archive-headers -f --file-headers " +
+				"-p --private-headers -h --section-headers --headers " +
+				"-x --all-headers -d --disassemble " +
+				"-D --disassemble-all -S --source -s --full-contents " +
+				"-g --debugging -e --debugging-tags -G --stabs " +
+				"-t --syms -T --dynamic-syms -r --reloc " +
+				"-R --dynamic-reloc -v --version -i --info " +
+				"-H --help -l --line-numbers -F --file-offsets " +
+				"-C --demangle --recurse-limit --no-recurse-limit " +
+				"-w --wide -z --disassemble-zeroes --no-addresses " +
+				"--prefix-addresses --show-raw-insn " +
+				"--no-show-raw-insn --show-all-symbols " +
+				"--special-syms --inlines",
+		),
+		valueFlags: map[string]valueFlag{
+			"-j": {separate: true, attached: true, check: nonEmpty},
+			"--section": {
+				separate: true, equals: true, check: nonEmpty,
+			},
+			"-M": {separate: true, attached: true, check: nonEmpty},
+			"--disassembler-options": {
+				separate: true, equals: true, check: nonEmpty,
+			},
+			"--disassemble":   {equals: true, check: nonEmpty},
+			"--demangle":      {equals: true, check: demangleCheck},
+			"--insn-width":    {equals: true, check: nonEmpty},
+			"--start-address": {equals: true, check: nonEmpty},
+			"--stop-address":  {equals: true, check: nonEmpty},
+			"--adjust-vma":    {equals: true, check: nonEmpty},
+		},
+		rejectAtFile: true,
+		operands:     validFileOperands,
+	}
+)
+
+// commandSpecs is the single source of truth for allowed commands, pipeline
+// filters, argument validators, and command rewriters.
+var commandSpecs = map[string]commandSpec{
+	"cat":           {filter: true},
+	"cd":            {},
+	"command":       {validate: validateCommandLookup},
+	"cut":           {filter: true},
+	"diff":          {filter: true},
+	"echo":          {},
+	"false":         {},
+	"find":          {validate: validateFind},
+	"git":           {validate: validateGit, rewrite: rewriteGit},
+	"go":            {},
+	"gofmt":         {},
+	"golangci-lint": {},
+	"govulncheck":   {},
+	"grep":          {filter: true},
+	"head":          {filter: true},
+	"jq":            {filter: true},
+	"ls":            {},
+	"man":           {validate: validateMan},
+	"meson":         {},
+	"ninja":         {},
+	"nl":            {filter: true},
+	"nm":            {flags: nmFlags},
+	"objdump":       {flags: objdumpFlags},
+	"printf":        {validate: validatePrintf},
+	"pwd":           {},
+	"readelf":       {flags: readelfFlags, rewrite: rewriteReadelf},
+	"rg":            {filter: true, validate: validateRg},
+	"sed":           {filter: true, validate: validateSed},
+	"set":           {validate: validateSet},
+	"sha1sum":       {},
+	"sort":          {filter: true},
+	"stat":          {flags: statFlags},
+	"strings":       {flags: stringsFlags, rewrite: rewriteStrings},
+	"tail":          {filter: true},
+	"tar":           {validate: validateTar, rewrite: rewriteTar},
+	"tee":           {filter: true},
+	"test":          {validate: validateTestCall, rawCall: true},
+	"true":          {},
+	"uniq":          {filter: true},
+	"wc":            {filter: true},
+}
+
+func rewriteGit(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+	if len(call.Args) < 2 {
+		return
+	}
+	insert(call.Args[1].Pos(), "-c core.fsmonitor=false ")
+	subcmd, _ := extractStaticWord(call.Args[1])
+	if subcmd == "ls-files" && len(call.Args) > 2 {
+		arg, _ := extractStaticWord(call.Args[2])
+		if arg != "--" {
+			insert(call.Args[2].Pos(), "-- ")
+		}
+	}
+}
+
+func rewriteTar(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+	if len(call.Args) == 0 {
+		return
+	}
+	insert(call.Args[0].Pos(), "TAR_OPTIONS='' ")
+}
+
+func rewriteStrings(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+	if len(call.Args) < 2 {
+		return
+	}
+	first, _ := extractStaticWord(call.Args[1])
+	if first != "-a" && first != "--all" {
+		insert(call.Args[1].Pos(), "-a ")
+	}
+}
+
+func rewriteReadelf(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+	if len(call.Args) < 2 {
+		return
+	}
+	first, _ := extractStaticWord(call.Args[1])
+	if first != "-wN" {
+		insert(call.Args[1].Pos(), "-wN ")
+	}
+}
+
+// validateCommandLookup allows `command -v <name>` and `command -V <name>`
+// with a single safe command name.
+func validateCommandLookup(_ *syntax.CallExpr, words []string) Decision {
+	if len(words) != 3 || (words[1] != "-v" && words[1] != "-V") {
+		return Prompt("")
+	}
+	name := words[2]
+	if name == "" || strings.HasPrefix(name, "-") ||
+		strings.ContainsAny(name, " *?[{~\t\r\n") {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+// validateFind verifies that find invocations do not include execution,
+// deletion, or file-writing predicates.
+func validateFind(_ *syntax.CallExpr, words []string) Decision {
+	for _, word := range words[1:] {
+		if disallowedFindFlags[word] {
+			return Prompt("")
+		}
+	}
+	return Allow()
+}
+
+// validateRg ensures ripgrep invocations do not execute preprocessors via
+// --pre flags.
+func validateRg(_ *syntax.CallExpr, words []string) Decision {
+	for _, word := range words[1:] {
+		if word == "--pre" || strings.HasPrefix(word, "--pre=") {
+			return Prompt("")
+		}
+	}
+	return Allow()
+}
+
+// validateSed requires the --sandbox flag as an option before -- or positional
+// arguments to prevent execution or arbitrary file writes.
+func validateSed(_ *syntax.CallExpr, words []string) Decision {
+	args := words[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--sandbox" {
+			return Allow()
+		}
+		if !strings.HasPrefix(arg, "-") {
+			break
+		}
+		switch arg {
+		case "-e", "--expression", "-f", "--file", "-l", "--line-length":
+			i++
+		}
+	}
+	return Prompt(SedSandboxAdvice)
+}
+
+// validateGit ensures git invocations only run permitted read-only subcommands.
+func validateGit(_ *syntax.CallExpr, words []string) Decision {
+	if len(words) < 2 {
+		return Prompt("")
+	}
+	subcmd := words[1]
+	if !allowedGitSubcommands[subcmd] {
+		return Prompt("")
+	}
+	switch subcmd {
+	case "grep":
+		return validateGitGrep(words[2:])
+	case "log":
+		return validateGitLog(words[2:])
+	case "remote":
+		if len(words) != 2 &&
+			!slices.Equal(words[2:], []string{"-v"}) &&
+			!slices.Equal(words[2:], []string{"--verbose"}) {
+			return Prompt("")
+		}
+	case "ls-files":
+		if len(words) > 2 && words[2] != "--" {
+			for _, pathspec := range words[2:] {
+				if strings.HasPrefix(pathspec, "-") {
+					return Prompt("")
+				}
+			}
+		}
+	}
+	return Allow()
+}
+
+// validateGitLog verifies git log invocations do not execute external diff or
+// text conversion drivers.
+func validateGitLog(words []string) Decision {
+	for _, word := range words {
+		if disallowedGitLogFlags[word] {
+			return Prompt("")
+		}
+	}
+	return Allow()
+}
+
+// validateGitGrep verifies git grep invocations do not launch pagers or
+// external converters.
+func validateGitGrep(words []string) Decision {
+	for _, word := range words {
+		if disallowedGitGrepFlags[word] ||
+			word == "-O" ||
+			word == "--open-files-in-pager" ||
+			strings.HasPrefix(word, "-O") ||
+			strings.HasPrefix(word, "--open-files-in-pager=") {
+			return Prompt("")
+		}
+	}
+	return Allow()
+}
+
+// validatePrintf allows printf with a literal format string containing only %%
+// and %s specifiers.
+func validatePrintf(_ *syntax.CallExpr, words []string) Decision {
+	if len(words) < 2 {
+		return Prompt("")
+	}
+	format := words[1]
+	if strings.HasPrefix(format, "-") || strings.ContainsAny(format, "*?[{~") {
+		return Prompt("")
+	}
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		i++
+		if i == len(format) || (format[i] != '%' && format[i] != 's') {
+			return Prompt("")
+		}
+	}
+	return Allow()
+}
+
+// validateSet allows only `set -- ...` positional parameter assignment.
+func validateSet(_ *syntax.CallExpr, words []string) Decision {
+	if len(words) < 2 || words[1] != "--" {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+// validateTar allows read-only gzip archive listing and stdout extraction.
+func validateTar(_ *syntax.CallExpr, words []string) Decision {
+	switch {
+	case len(words) == 3 && words[1] == "-tzf":
+	case len(words) == 4 && words[1] == "-xOzf":
+	default:
+		return Prompt("")
+	}
+	if !validFileOperands(words[2:]) {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+// validateTestCall handles both `test $? <op> <n>` exit-status comparisons and
+// static unary file predicate tests.
+func validateTestCall(call *syntax.CallExpr, _ []string) Decision {
+	if checkTestExitStatus(call.Args[1:]).IsAllowed() {
+		return Allow()
+	}
+	words, ok := extractStaticWords(call.Args)
+	if !ok {
+		return Prompt("")
+	}
+	args := words[1:]
+	if len(args) == 3 && args[0] == "!" && validFileOperands(args[2:]) {
+		args = args[1:]
+	}
+	if len(args) != 2 {
+		return Prompt("")
+	}
+	switch args[0] {
+	case "-d", "-e", "-f", "-L", "-r", "-s", "-w", "-x":
+		return Allow()
+	default:
+		return Prompt("")
+	}
+}
+
+// checkTestExitStatus validates `test $? <op> <n>` (and `test ! $? <op> <n>`)
+// integer exit status comparisons.
+func checkTestExitStatus(args []*syntax.Word) Decision {
+	if len(args) == 4 {
+		op, ok := extractStaticWord(args[0])
+		if !ok || op != "!" {
+			return Prompt("")
+		}
+		args = args[1:]
+	}
+	if len(args) != 3 || !isExitStatusParam(args[0]) {
+		return Prompt("")
+	}
+	op, ok := extractStaticWord(args[1])
+	if !ok {
+		return Prompt("")
+	}
+	switch op {
+	case "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
+	default:
+		return Prompt("")
+	}
+	rhs, ok := extractStaticWord(args[2])
+	if !ok {
+		return Prompt("")
+	}
+	if _, err := strconv.ParseUint(rhs, 10, 8); err != nil {
+		return Prompt("")
+	}
+	return Allow()
+}
+
+// isSectionArg verifies if an argument matches a standard man section.
+func isSectionArg(arg string) bool {
+	if len(arg) == 0 || len(arg) > 3 {
+		return false
+	}
+	first := arg[0]
+	if first < '1' || first > '9' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		ch := arg[i]
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// validManOperands verifies that man positional arguments include at least one
+// non-section page name without path separators.
+func validManOperands(operands []string) bool {
+	hasTarget := false
+	for _, word := range operands {
+		if isSectionArg(word) {
+			continue
+		}
+		if strings.Contains(word, "/") || strings.Contains(word, `\`) {
+			return false
+		}
+		hasTarget = true
+	}
+	return hasTarget
+}
+
+// validateMan verifies man arguments against an allowlist of flags, sections,
+// and safe page names, including the `man -P cat [section] <page>` form.
+func validateMan(_ *syntax.CallExpr, words []string) Decision {
+	args := words[1:]
+	if len(args) >= 2 && args[0] == "-P" && args[1] == "cat" {
+		pages := args[2:]
+		if len(pages) == 2 && isSectionArg(pages[0]) {
+			pages = pages[1:]
+		}
+		if len(pages) != 1 || !validFileOperands(pages) ||
+			strings.Contains(pages[0], "/") || isSectionArg(pages[0]) {
+			return Prompt("")
+		}
+		return Allow()
+	}
+	return manFlags.validate(args)
+}

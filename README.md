@@ -71,7 +71,7 @@ modes. Claude Code still applies its own permission rules.
 In Crush, Ambashador auto-approves selected shell commands, including common
 file operations, Git inspection, and reading local archives, binaries, and
 manual pages. Approval depends on the command and its arguments, not just the
-program name. Anything outside the [allowlist](internal/hook/validate.go) falls
+program name. Anything outside the [allowlist](internal/hook/commands.go) falls
 through to Crush's normal permission flow.
 
 Some commands are rewritten to limit side effects, such as ignoring tar's

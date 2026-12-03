@@ -44,17 +44,33 @@ allow	uniq f
 allow	sort f
 allow	sort -r f
 allow	sort -u f
-allow	sha1sum /tmp/lagoon-graphql-{ws-5.16.0,sse-2.5.4}-review.tgz
+allow	sha1sum /tmp/example-{foo-1.0.0,bar-2.0.0}-archive.tgz
+allow	stat ./file
 allow	stat -Lc '%F %a %n' /run/example.conf /proc/123/root/etc/example.conf
+allow	stat -Lc '%F %a' ./file
+allow	stat --printf '%F %a %n' ./file
+allow	stat --format='%s %n' ./file
+allow	stat -L --printf='%n' ./file
+deny	stat
 deny	stat -Lc '%F %a %n'
 deny	stat -Lc '%F %a %n' ./conf*
 deny	stat -Lc '%F %a %n' "$file"
 deny	stat -Lc '%F %a %n' ./file --cached=never
-deny	stat -Lc '%F %a' ./file
-deny	stat --printf '%F %a %n' ./file
+deny	stat --cached=never ./file
+deny	stat --printf= ./file
+deny	stat --format= ./file
+deny	stat -c
 allow	test -d node_modules
-allow	test ! -e README.md && test -f cato-dns.conf.example
+allow	test ! -e README.md && test -f example.conf.sample
 allow	test ! -L ./link
+allow	test $? -le 1
+allow	test "$?" -eq 0
+allow	test ! $? -gt 1
+deny	test $? -le 256
+deny	test $? -le -1
+deny	test $? = 0
+deny	test $? -le "$n"
+deny	test ${?:+1} -le 1
 deny	test ! -e
 deny	test ! ! -e README.md
 deny	test ! -v 'values[0]'
@@ -97,6 +113,10 @@ deny	find . -execdir rm -rf {} +
 deny	find . -ok rm {} \;
 deny	find . -okdir rm {} \;
 deny	find . -delete
+deny	find . -fprint /tmp/out
+deny	find . -fprint0 /tmp/out
+deny	find . -fprintf /tmp/out '%p\n'
+deny	find . -fls /tmp/out
 
 # 'git' is allowed only for read-only subcommands, named immediately after it.
 rewrite	git status	git -c core.fsmonitor=false status
@@ -208,16 +228,31 @@ deny	nm --plugin /tmp/lib.so main.o
 deny	nm --plugin=lib.so main.o
 deny	nm @options.txt
 deny	nm -f unknown main.o
+deny	nm
+deny	nm -a *.o
+deny	nm -a -
 
 # 'objdump' allows disassembling and header dumping, but external commands/plugins/response files are denied.
 allow	objdump -d main.o
 allow	objdump -d -M intel main.o
 allow	objdump -x -s main.o
 allow	objdump -j .text -d main.o
+allow	objdump -j.text -d main.o
+allow	objdump -Mintel -d main.o
 allow	objdump --section=.text -d main.o
 allow	objdump --disassemble=main main.o
 allow	objdump -S -C main.o
 allow	objdump --demangle=rust main.o
+deny	objdump
+deny	objdump -d
+deny	objdump -d *.o
+deny	objdump -d -j
+deny	objdump -d -M
+deny	objdump --disassemble= main.o
+deny	objdump --start-address= main.o
+deny	objdump --stop-address= main.o
+deny	objdump --adjust-vma= main.o
+deny	objdump --insn-width= main.o
 deny	objdump @options.txt
 deny	objdump --dwarf=follow-links main.o
 deny	objdump -WK main.o
@@ -259,10 +294,15 @@ deny	readelf -Ws "$file"
 deny	cat ./program | strings -a ./program
 rewrite	strings -t x -n 4 ./program | rg 'socket'; objdump -d ./program | rg 'call' | sed --sandbox -n '1,35p'; readelf -Ws ./program | rg 'symbol@'; man -P cat systemd.exec 2>/dev/null | rg -n -A 10 'SupplementaryGroups='	strings -a -t x -n 4 ./program | rg 'socket'; objdump -d ./program | rg 'call' | sed --sandbox -n '1,35p'; readelf -wN -Ws ./program | rg 'symbol@'; man -P cat systemd.exec 2>/dev/null | rg -n -A 10 'SupplementaryGroups='
 allow	sed --sandbox -n 1p f > out
+allow	sed -n --sandbox 1p f
+allow	sed -e 's/a/b/' --sandbox f
 explain	sed -i s/a/b/ f
 explain	sed w out f
 explain	sed -n 1p f
 explain	ls | sed s/a/b/
+explain	sed -- --sandbox f
+explain	sed 's/a/b/' --sandbox
+explain	sed -e --sandbox f
 
 # File descriptor duplication is permitted, but only in the '<digit>>&<digit>'
 # form and only where it cannot mask a real redirect or a backgrounding '&'.

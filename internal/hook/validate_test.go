@@ -103,3 +103,14 @@ func TestValidateEmptyAndUnset(t *testing.T) {
 		assert.Equal(t, hook.Prompt(""), dec)
 	})
 }
+
+func TestValidateStatPrintfAndWC(t *testing.T) {
+	cmd := `stat --printf='%n\nsize_bytes=%s\nmodified=%y\n' ` +
+		`example-events.ndjson && wc -l example-events.ndjson`
+	assert.Equal(t, hook.Allow(), hook.Validate(cmd))
+}
+
+func TestValidateRgWithExitStatusTest(t *testing.T) {
+	cmd := `rg -i -c 'foo.?bar|\bbaz\b' example-events.ndjson; test $? -le 1`
+	assert.Equal(t, hook.Allow(), hook.Validate(cmd))
+}
