@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,7 +35,7 @@ var (
 		"-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls",
 	)
 	allowedGitSubcommands = flagSet(
-		"diff grep ls-files remote show status log",
+		"diff grep ls-files ls-remote remote show status log",
 	)
 	disallowedGitGrepFlags = flagSet("--textconv")
 	disallowedGitLogFlags  = flagSet("--ext-diff --textconv")
@@ -195,16 +196,18 @@ var commandSpecs = map[string]commandSpec{
 }
 
 func rewriteGit(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
-	if len(call.Args) < 2 {
+	words, ok := extractStaticWords(call.Args)
+	if !ok {
 		return
 	}
-	insert(call.Args[1].Pos(), "-c core.fsmonitor=false ")
-	subcmd, _ := extractStaticWord(call.Args[1])
-	if subcmd == "ls-files" && len(call.Args) > 2 {
-		arg, _ := extractStaticWord(call.Args[2])
-		if arg != "--" {
-			insert(call.Args[2].Pos(), "-- ")
-		}
+	index, ok := gitSubcommandIndex(words)
+	if !ok {
+		return
+	}
+	insert(call.Args[index].Pos(), "-c core.fsmonitor=false ")
+	arg := index + 1
+	if words[index] == "ls-files" && arg < len(words) && words[arg] != "--" {
+		insert(call.Args[arg].Pos(), "-- ")
 	}
 }
 
@@ -294,33 +297,67 @@ func validateSed(_ *syntax.CallExpr, words []string) Decision {
 	return Prompt(SedSandboxAdvice)
 }
 
+func gitSubcommandIndex(words []string) (int, bool) {
+	index := 1
+	for index < len(words) && words[index] == "-C" {
+		if index+1 >= len(words) || words[index+1] == "" ||
+			strings.ContainsAny(words[index+1], "*?[]{}~") {
+			return 0, false
+		}
+		index += 2
+	}
+	return index, index < len(words)
+}
+
 // validateGit ensures git invocations only run permitted read-only subcommands.
 func validateGit(_ *syntax.CallExpr, words []string) Decision {
-	if len(words) < 2 {
+	index, ok := gitSubcommandIndex(words)
+	if !ok {
 		return Prompt("")
 	}
-	subcmd := words[1]
+	subcmd := words[index]
+	args := words[index+1:]
 	if !allowedGitSubcommands[subcmd] {
 		return Prompt("")
 	}
 	switch subcmd {
 	case "grep":
-		return validateGitGrep(words[2:])
+		return validateGitGrep(args)
 	case "log":
-		return validateGitLog(words[2:])
+		return validateGitLog(args)
+	case "ls-remote":
+		return validateGitLsRemote(args)
 	case "remote":
-		if len(words) != 2 &&
-			!slices.Equal(words[2:], []string{"-v"}) &&
-			!slices.Equal(words[2:], []string{"--verbose"}) {
+		if len(args) != 0 &&
+			!slices.Equal(args, []string{"-v"}) &&
+			!slices.Equal(args, []string{"--verbose"}) {
 			return Prompt("")
 		}
 	case "ls-files":
-		if len(words) > 2 && words[2] != "--" {
-			for _, pathspec := range words[2:] {
+		if len(args) > 0 && args[0] != "--" {
+			for _, pathspec := range args {
 				if strings.HasPrefix(pathspec, "-") {
 					return Prompt("")
 				}
 			}
+		}
+	}
+	return Allow()
+}
+
+func validateGitLsRemote(args []string) Decision {
+	if len(args) == 0 || !strings.HasPrefix(args[0], "https://") ||
+		strings.ContainsAny(args[0], "*?[]{} \t\r\n") {
+		return Prompt("")
+	}
+	remote, err := url.Parse(args[0])
+	if err != nil || remote.Hostname() == "" || remote.User != nil {
+		return Prompt("")
+	}
+	for _, ref := range args[1:] {
+		if ref == "" || strings.HasPrefix(ref, "-") ||
+			strings.ContainsAny(ref, "*?[]{}~ \t\r\n") {
+			return Prompt("")
 		}
 	}
 	return Allow()

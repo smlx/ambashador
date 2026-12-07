@@ -134,6 +134,20 @@ deny	git remote update
 deny	git remote --verbose show origin
 deny	git remote set-url origin elsewhere
 deny	git remote -v --verbose
+rewrite	git ls-remote https://github.com/uselagoon/remote-controller.git HEAD; git ls-remote https://github.com/uselagoon/lagoon-charts.git HEAD	git -c core.fsmonitor=false ls-remote https://github.com/uselagoon/remote-controller.git HEAD; git -c core.fsmonitor=false ls-remote https://github.com/uselagoon/lagoon-charts.git HEAD
+rewrite	git ls-remote 'https://example.test:8443/team/repo.git'	git -c core.fsmonitor=false ls-remote 'https://example.test:8443/team/repo.git'
+rewrite	git ls-remote https://example.test/team/repo.git refs/heads/main refs/tags/v1.0	git -c core.fsmonitor=false ls-remote https://example.test/team/repo.git refs/heads/main refs/tags/v1.0
+deny	git ls-remote
+deny	git ls-remote origin HEAD
+deny	git ls-remote /tmp/repo HEAD
+deny	git ls-remote ssh://example.test/team/repo.git HEAD
+deny	git ls-remote 'ext::example' HEAD
+deny	git ls-remote 'https::example' HEAD
+deny	git ls-remote https://user@example.test/team/repo.git HEAD
+deny	git ls-remote --upload-pack=example https://example.test/team/repo.git HEAD
+deny	git ls-remote https://example.test/team/repo.git --upload-pack=example
+deny	git ls-remote https://example.test/* HEAD
+deny	git ls-remote https://example.test/team/repo.git $REF
 rewrite	git grep pattern	git -c core.fsmonitor=false grep pattern
 rewrite	git grep -n --cached pattern	git -c core.fsmonitor=false grep -n --cached pattern
 rewrite	git ls-files	git -c core.fsmonitor=false ls-files
@@ -148,7 +162,20 @@ deny	git push
 deny	git commit -m x
 deny	git reset --hard
 deny	git -c core.pager=sh diff
-deny	git -C /tmp status
+rewrite	git -C /tmp status	git -C /tmp -c core.fsmonitor=false status
+rewrite	git -C '/tmp/repo with spaces' log --all --oneline | head -30 && git -C /tmp/repo log --oneline -G'pattern' -- api	git -C '/tmp/repo with spaces' -c core.fsmonitor=false log --all --oneline | head -30 && git -C /tmp/repo -c core.fsmonitor=false log --oneline -G'pattern' -- api
+rewrite	git -C /tmp -C repo ls-files '*lock*'	git -C /tmp -C repo -c core.fsmonitor=false ls-files -- '*lock*'
+deny	git -C
+deny	git -C /tmp
+deny	git -C '' status
+deny	git -C "$REPO" status
+deny	git -C /tmp/* status
+deny	git -C /tmp/{one,two} status
+deny	git -C /tmp -c core.pager=sh log
+deny	git -C /tmp push
+deny	git -C /tmp log --ext-diff
+deny	git -C /tmp ls-files --recurse-submodules
+deny	git -C /tmp ls-remote origin HEAD
 deny	git grep --textconv pattern
 deny	git grep --open-files-in-pager pattern
 deny	git grep --open-files-in-pager=less pattern
