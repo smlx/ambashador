@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -8,17 +9,18 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// SedSandboxAdvice is context advice provided when sed is run without sandbox.
-const SedSandboxAdvice = `Use the --sandbox flag when calling "sed": "sed --sandbox ..."`
-
 // commandSpec defines the allowlist policy, argument validator, and optional
 // rewriter for a single command.
 type commandSpec struct {
 	filter   bool
 	flags    *flagSpec
-	validate func(call *syntax.CallExpr, words []string) Decision
+	validate func(call *syntax.CallExpr, words []string, env map[string]string) Decision
 	rawCall  bool
-	rewrite  func(call *syntax.CallExpr, insert func(syntax.Pos, string))
+	rewrite  func(
+		call *syntax.CallExpr,
+		env map[string]string,
+		insert func(syntax.Pos, string),
+	)
 }
 
 var (
@@ -27,6 +29,7 @@ var (
 		"none", "auto", "gnu-v3", "java", "gnat", "dlang", "rust",
 	)
 	nmFormatCheck = oneOf("bsd", "sysv", "posix", "just-symbols")
+	getMethod     = oneOf("GET")
 )
 
 var (
@@ -34,7 +37,7 @@ var (
 		"-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls",
 	)
 	allowedGitSubcommands = flagSet(
-		"diff grep ls-files remote show status log",
+		"diff grep ls-files ls-remote remote show status log",
 	)
 	disallowedGitGrepFlags = flagSet("--textconv")
 	disallowedGitLogFlags  = flagSet("--ext-diff --textconv")
@@ -147,6 +150,22 @@ var (
 		rejectAtFile: true,
 		operands:     validFileOperands,
 	}
+
+	ghAPIFlags = &flagSpec{
+		boolFlags: flagSet(
+			"-i --include --paginate --slurp --silent --verbose",
+		),
+		valueFlags: map[string]valueFlag{
+			"-q":       {separate: true, attached: true, check: nonEmpty},
+			"--jq":     {separate: true, equals: true, check: nonEmpty},
+			"-X":       {separate: true, attached: true, check: getMethod},
+			"--method": {separate: true, equals: true, check: getMethod},
+			"-H":       {separate: true, attached: true, check: nonEmpty},
+			"--header": {separate: true, equals: true, check: nonEmpty},
+			"--cache":  {separate: true, equals: true, check: nonEmpty},
+		},
+		operands: validGhAPIEndpoints,
+	}
 )
 
 // commandSpecs is the single source of truth for allowed commands, pipeline
@@ -160,6 +179,7 @@ var commandSpecs = map[string]commandSpec{
 	"echo":          {},
 	"false":         {},
 	"find":          {validate: validateFind},
+	"gh":            {validate: validateGh},
 	"git":           {validate: validateGit, rewrite: rewriteGit},
 	"go":            {},
 	"gofmt":         {},
@@ -179,7 +199,7 @@ var commandSpecs = map[string]commandSpec{
 	"pwd":           {},
 	"readelf":       {flags: readelfFlags, rewrite: rewriteReadelf},
 	"rg":            {filter: true, validate: validateRg},
-	"sed":           {filter: true, validate: validateSed},
+	"sed":           {filter: true, validate: validateSed, rewrite: rewriteSed},
 	"set":           {validate: validateSet},
 	"sha1sum":       {},
 	"sort":          {filter: true},
@@ -194,50 +214,87 @@ var commandSpecs = map[string]commandSpec{
 	"wc":            {filter: true},
 }
 
-func rewriteGit(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
-	if len(call.Args) < 2 {
+func rewriteGit(
+	call *syntax.CallExpr,
+	env map[string]string,
+	insert func(syntax.Pos, string),
+) {
+	words, ok := extractStaticWords(call.Args, env)
+	if !ok {
 		return
 	}
-	insert(call.Args[1].Pos(), "-c core.fsmonitor=false ")
-	subcmd, _ := extractStaticWord(call.Args[1])
-	if subcmd == "ls-files" && len(call.Args) > 2 {
-		arg, _ := extractStaticWord(call.Args[2])
-		if arg != "--" {
-			insert(call.Args[2].Pos(), "-- ")
-		}
+	index, ok := gitSubcommandIndex(words)
+	if !ok {
+		return
+	}
+	insert(call.Args[index].Pos(), "-c core.fsmonitor=false ")
+	arg := index + 1
+	if words[index] == "ls-files" && arg < len(words) && words[arg] != "--" {
+		insert(call.Args[arg].Pos(), "-- ")
 	}
 }
 
-func rewriteTar(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+func rewriteTar(
+	call *syntax.CallExpr,
+	_ map[string]string,
+	insert func(syntax.Pos, string),
+) {
 	if len(call.Args) == 0 {
 		return
 	}
 	insert(call.Args[0].Pos(), "TAR_OPTIONS='' ")
 }
 
-func rewriteStrings(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+func rewriteStrings(
+	call *syntax.CallExpr,
+	env map[string]string,
+	insert func(syntax.Pos, string),
+) {
 	if len(call.Args) < 2 {
 		return
 	}
-	first, _ := extractStaticWord(call.Args[1])
+	first, _ := extractStaticWord(call.Args[1], env)
 	if first != "-a" && first != "--all" {
 		insert(call.Args[1].Pos(), "-a ")
 	}
 }
 
-func rewriteReadelf(call *syntax.CallExpr, insert func(syntax.Pos, string)) {
+func rewriteReadelf(
+	call *syntax.CallExpr,
+	env map[string]string,
+	insert func(syntax.Pos, string),
+) {
 	if len(call.Args) < 2 {
 		return
 	}
-	first, _ := extractStaticWord(call.Args[1])
+	first, _ := extractStaticWord(call.Args[1], env)
 	if first != "-wN" {
 		insert(call.Args[1].Pos(), "-wN ")
 	}
 }
 
+func rewriteSed(
+	call *syntax.CallExpr,
+	env map[string]string,
+	insert func(syntax.Pos, string),
+) {
+	if len(call.Args) < 2 {
+		return
+	}
+	words, ok := extractStaticWords(call.Args, env)
+	if !ok || hasSedSandbox(words[1:]) {
+		return
+	}
+	insert(call.Args[1].Pos(), "--sandbox ")
+}
+
 // validateCommandLookup allows `command -v <name>` and `command -V <name>`
 // with a single safe command name.
-func validateCommandLookup(_ *syntax.CallExpr, words []string) Decision {
+func validateCommandLookup(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	if len(words) != 3 || (words[1] != "-v" && words[1] != "-V") {
 		return Prompt("")
 	}
@@ -251,7 +308,11 @@ func validateCommandLookup(_ *syntax.CallExpr, words []string) Decision {
 
 // validateFind verifies that find invocations do not include execution,
 // deletion, or file-writing predicates.
-func validateFind(_ *syntax.CallExpr, words []string) Decision {
+func validateFind(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	for _, word := range words[1:] {
 		if disallowedFindFlags[word] {
 			return Prompt("")
@@ -260,9 +321,57 @@ func validateFind(_ *syntax.CallExpr, words []string) Decision {
 	return Allow()
 }
 
+// validateGh allows read-only `gh api` GET requests against relative GitHub
+// REST API paths.
+func validateGh(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
+	if len(words) < 3 || words[1] != "api" {
+		return Prompt("")
+	}
+	return ghAPIFlags.validate(words[2:])
+}
+
+// validGhAPIEndpoints verifies that `gh api` targets a single relative REST
+// API endpoint without scheme, host override, graphql, or path traversal.
+func validGhAPIEndpoints(operands []string) bool {
+	if len(operands) != 1 {
+		return false
+	}
+	endpoint := operands[0]
+	if endpoint == "" ||
+		strings.Contains(endpoint, "://") ||
+		strings.HasPrefix(endpoint, "//") ||
+		strings.ContainsAny(endpoint, " \t\r\n\\") {
+		return false
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" ||
+		parsed.User != nil {
+		return false
+	}
+	cleanPath := strings.TrimPrefix(parsed.Path, "/")
+	if cleanPath == "" || cleanPath == "graphql" ||
+		strings.HasPrefix(cleanPath, "graphql/") {
+		return false
+	}
+	for segment := range strings.SplitSeq(cleanPath, "/") {
+		if segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // validateRg ensures ripgrep invocations do not execute preprocessors via
 // --pre flags.
-func validateRg(_ *syntax.CallExpr, words []string) Decision {
+func validateRg(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	for _, word := range words[1:] {
 		if word == "--pre" || strings.HasPrefix(word, "--pre=") {
 			return Prompt("")
@@ -271,56 +380,136 @@ func validateRg(_ *syntax.CallExpr, words []string) Decision {
 	return Allow()
 }
 
-// validateSed requires the --sandbox flag as an option before -- or positional
-// arguments to prevent execution or arbitrary file writes.
-func validateSed(_ *syntax.CallExpr, words []string) Decision {
-	args := words[1:]
+// hasSedSandbox reports whether --sandbox appears as an option before -- or
+// the first positional argument.
+func hasSedSandbox(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
-			break
+		if arg == "--" || !strings.HasPrefix(arg, "-") {
+			return false
 		}
 		if arg == "--sandbox" {
-			return Allow()
-		}
-		if !strings.HasPrefix(arg, "-") {
-			break
+			return true
 		}
 		switch arg {
 		case "-e", "--expression", "-f", "--file", "-l", "--line-length":
 			i++
 		}
 	}
-	return Prompt(SedSandboxAdvice)
+	return false
+}
+
+// validateSed rejects in-place editing flags (-i / --in-place) while allowing
+// read-only sed invocations (which rewriteSed ensures run with --sandbox).
+func validateSed(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
+	args := words[1:]
+	if len(args) == 0 {
+		return Prompt("")
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if arg == "--in-place" || strings.HasPrefix(arg, "--in-place=") {
+			return Prompt("")
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") &&
+			len(arg) >= 2 && hasSedInPlaceShortFlag(arg[1:]) {
+			return Prompt("")
+		}
+		switch arg {
+		case "-e", "--expression", "-f", "--file", "-l", "--line-length":
+			i++
+		}
+	}
+	return Allow()
+}
+
+// hasSedInPlaceShortFlag reports whether a clustered short-option string
+// invokes sed's -i flag before any option that consumes the remainder of the
+// token as its argument (-e, -f, -l).
+func hasSedInPlaceShortFlag(cluster string) bool {
+	for i := 0; i < len(cluster); i++ {
+		switch cluster[i] {
+		case 'i':
+			return true
+		case 'e', 'f', 'l':
+			return false
+		}
+	}
+	return false
+}
+
+func gitSubcommandIndex(words []string) (int, bool) {
+	index := 1
+	for index < len(words) && words[index] == "-C" {
+		if index+1 >= len(words) || words[index+1] == "" ||
+			strings.ContainsAny(words[index+1], "*?[]{}~") {
+			return 0, false
+		}
+		index += 2
+	}
+	return index, index < len(words)
 }
 
 // validateGit ensures git invocations only run permitted read-only subcommands.
-func validateGit(_ *syntax.CallExpr, words []string) Decision {
-	if len(words) < 2 {
+func validateGit(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
+	index, ok := gitSubcommandIndex(words)
+	if !ok {
 		return Prompt("")
 	}
-	subcmd := words[1]
+	subcmd := words[index]
+	args := words[index+1:]
 	if !allowedGitSubcommands[subcmd] {
 		return Prompt("")
 	}
 	switch subcmd {
 	case "grep":
-		return validateGitGrep(words[2:])
+		return validateGitGrep(args)
 	case "log":
-		return validateGitLog(words[2:])
+		return validateGitLog(args)
+	case "ls-remote":
+		return validateGitLsRemote(args)
 	case "remote":
-		if len(words) != 2 &&
-			!slices.Equal(words[2:], []string{"-v"}) &&
-			!slices.Equal(words[2:], []string{"--verbose"}) {
+		if len(args) != 0 &&
+			!slices.Equal(args, []string{"-v"}) &&
+			!slices.Equal(args, []string{"--verbose"}) {
 			return Prompt("")
 		}
 	case "ls-files":
-		if len(words) > 2 && words[2] != "--" {
-			for _, pathspec := range words[2:] {
+		if len(args) > 0 && args[0] != "--" {
+			for _, pathspec := range args {
 				if strings.HasPrefix(pathspec, "-") {
 					return Prompt("")
 				}
 			}
+		}
+	}
+	return Allow()
+}
+
+func validateGitLsRemote(args []string) Decision {
+	if len(args) == 0 || !strings.HasPrefix(args[0], "https://") ||
+		strings.ContainsAny(args[0], "*?[]{} \t\r\n") {
+		return Prompt("")
+	}
+	remote, err := url.Parse(args[0])
+	if err != nil || remote.Hostname() == "" || remote.User != nil {
+		return Prompt("")
+	}
+	for _, ref := range args[1:] {
+		if ref == "" || strings.HasPrefix(ref, "-") ||
+			strings.ContainsAny(ref, "*?[]{}~ \t\r\n") {
+			return Prompt("")
 		}
 	}
 	return Allow()
@@ -354,7 +543,11 @@ func validateGitGrep(words []string) Decision {
 
 // validatePrintf allows printf with a literal format string containing only %%
 // and %s specifiers.
-func validatePrintf(_ *syntax.CallExpr, words []string) Decision {
+func validatePrintf(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	if len(words) < 2 {
 		return Prompt("")
 	}
@@ -375,7 +568,11 @@ func validatePrintf(_ *syntax.CallExpr, words []string) Decision {
 }
 
 // validateSet allows only `set -- ...` positional parameter assignment.
-func validateSet(_ *syntax.CallExpr, words []string) Decision {
+func validateSet(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	if len(words) < 2 || words[1] != "--" {
 		return Prompt("")
 	}
@@ -383,7 +580,11 @@ func validateSet(_ *syntax.CallExpr, words []string) Decision {
 }
 
 // validateTar allows read-only gzip archive listing and stdout extraction.
-func validateTar(_ *syntax.CallExpr, words []string) Decision {
+func validateTar(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	switch {
 	case len(words) == 3 && words[1] == "-tzf":
 	case len(words) == 4 && words[1] == "-xOzf":
@@ -398,11 +599,15 @@ func validateTar(_ *syntax.CallExpr, words []string) Decision {
 
 // validateTestCall handles both `test $? <op> <n>` exit-status comparisons and
 // static unary file predicate tests.
-func validateTestCall(call *syntax.CallExpr, _ []string) Decision {
-	if checkTestExitStatus(call.Args[1:]).IsAllowed() {
+func validateTestCall(
+	call *syntax.CallExpr,
+	_ []string,
+	env map[string]string,
+) Decision {
+	if checkTestExitStatus(call.Args[1:], env).IsAllowed() {
 		return Allow()
 	}
-	words, ok := extractStaticWords(call.Args)
+	words, ok := extractStaticWords(call.Args, env)
 	if !ok {
 		return Prompt("")
 	}
@@ -423,9 +628,9 @@ func validateTestCall(call *syntax.CallExpr, _ []string) Decision {
 
 // checkTestExitStatus validates `test $? <op> <n>` (and `test ! $? <op> <n>`)
 // integer exit status comparisons.
-func checkTestExitStatus(args []*syntax.Word) Decision {
+func checkTestExitStatus(args []*syntax.Word, env map[string]string) Decision {
 	if len(args) == 4 {
-		op, ok := extractStaticWord(args[0])
+		op, ok := extractStaticWord(args[0], env)
 		if !ok || op != "!" {
 			return Prompt("")
 		}
@@ -434,7 +639,7 @@ func checkTestExitStatus(args []*syntax.Word) Decision {
 	if len(args) != 3 || !isExitStatusParam(args[0]) {
 		return Prompt("")
 	}
-	op, ok := extractStaticWord(args[1])
+	op, ok := extractStaticWord(args[1], env)
 	if !ok {
 		return Prompt("")
 	}
@@ -443,7 +648,7 @@ func checkTestExitStatus(args []*syntax.Word) Decision {
 	default:
 		return Prompt("")
 	}
-	rhs, ok := extractStaticWord(args[2])
+	rhs, ok := extractStaticWord(args[2], env)
 	if !ok {
 		return Prompt("")
 	}
@@ -489,7 +694,11 @@ func validManOperands(operands []string) bool {
 
 // validateMan verifies man arguments against an allowlist of flags, sections,
 // and safe page names, including the `man -P cat [section] <page>` form.
-func validateMan(_ *syntax.CallExpr, words []string) Decision {
+func validateMan(
+	_ *syntax.CallExpr,
+	words []string,
+	_ map[string]string,
+) Decision {
 	args := words[1:]
 	if len(args) >= 2 && args[0] == "-P" && args[1] == "cat" {
 		pages := args[2:]

@@ -46,8 +46,6 @@ func TestValidateCases(t *testing.T) {
 				}, dec.UpdatedInput)
 			case "deny":
 				assert.Equal(t, hook.Prompt(""), dec)
-			case "explain":
-				assert.Equal(t, hook.Prompt(hook.SedSandboxAdvice), dec)
 			default:
 				t.Fatalf("unexpected expectation: %s", expectation)
 			}

@@ -2,11 +2,11 @@
 #
 #	<expectation><TAB><command>
 #
-# where <expectation> is 'allow' (the hook should auto-approve), 'deny' (the
-# hook should fall through to the interactive prompt) or 'explain' (fall through
-# and additionally return a 'context' string advising the model). Blank lines and
-# lines beginning with '#' are ignored. Leading and trailing whitespace in the
-# command is significant and preserved, so cases can cover odd spacing.
+# where <expectation> is 'allow' (the hook should auto-approve), 'rewrite' (the
+# hook should auto-approve with a rewritten command in the third column), or
+# 'deny' (the hook should fall through to the interactive prompt). Blank lines
+# and lines beginning with '#' are ignored. Leading and trailing whitespace in
+# the command is significant and preserved, so cases can cover odd spacing.
 
 # Plain commands on the allowlist.
 allow	ls -la
@@ -92,7 +92,7 @@ deny	tar -tzf host:archive.tgz
 deny	tar -tzf /tmp/archive.tgz --checkpoint=1
 deny	tar -tzf /tmp/*.tgz
 rewrite	tar -xOzf /tmp/archive.tgz package/lib/server.js | nl -ba | sed --sandbox -n '60,89p'	TAR_OPTIONS='' tar -xOzf /tmp/archive.tgz package/lib/server.js | nl -ba | sed --sandbox -n '60,89p'
-explain	tar -xOzf /tmp/archive.tgz package/lib/server.js | nl -ba | sed -n '60,89p'
+rewrite	tar -xOzf /tmp/archive.tgz package/lib/server.js | nl -ba | sed -n '60,89p'	TAR_OPTIONS='' tar -xOzf /tmp/archive.tgz package/lib/server.js | nl -ba | sed --sandbox -n '60,89p'
 deny	tar -xzf /tmp/archive.tgz package/lib/server.js
 deny	tar -xOzf host:archive.tgz package/lib/server.js
 deny	tar -xOzf /tmp/archive.tgz --to-command=sh
@@ -134,6 +134,20 @@ deny	git remote update
 deny	git remote --verbose show origin
 deny	git remote set-url origin elsewhere
 deny	git remote -v --verbose
+rewrite	git ls-remote https://github.com/uselagoon/remote-controller.git HEAD; git ls-remote https://github.com/uselagoon/lagoon-charts.git HEAD	git -c core.fsmonitor=false ls-remote https://github.com/uselagoon/remote-controller.git HEAD; git -c core.fsmonitor=false ls-remote https://github.com/uselagoon/lagoon-charts.git HEAD
+rewrite	git ls-remote 'https://example.test:8443/team/repo.git'	git -c core.fsmonitor=false ls-remote 'https://example.test:8443/team/repo.git'
+rewrite	git ls-remote https://example.test/team/repo.git refs/heads/main refs/tags/v1.0	git -c core.fsmonitor=false ls-remote https://example.test/team/repo.git refs/heads/main refs/tags/v1.0
+deny	git ls-remote
+deny	git ls-remote origin HEAD
+deny	git ls-remote /tmp/repo HEAD
+deny	git ls-remote ssh://example.test/team/repo.git HEAD
+deny	git ls-remote 'ext::example' HEAD
+deny	git ls-remote 'https::example' HEAD
+deny	git ls-remote https://user@example.test/team/repo.git HEAD
+deny	git ls-remote --upload-pack=example https://example.test/team/repo.git HEAD
+deny	git ls-remote https://example.test/team/repo.git --upload-pack=example
+deny	git ls-remote https://example.test/* HEAD
+deny	git ls-remote https://example.test/team/repo.git $REF
 rewrite	git grep pattern	git -c core.fsmonitor=false grep pattern
 rewrite	git grep -n --cached pattern	git -c core.fsmonitor=false grep -n --cached pattern
 rewrite	git ls-files	git -c core.fsmonitor=false ls-files
@@ -148,7 +162,20 @@ deny	git push
 deny	git commit -m x
 deny	git reset --hard
 deny	git -c core.pager=sh diff
-deny	git -C /tmp status
+rewrite	git -C /tmp status	git -C /tmp -c core.fsmonitor=false status
+rewrite	git -C '/tmp/repo with spaces' log --all --oneline | head -30 && git -C /tmp/repo log --oneline -G'pattern' -- api	git -C '/tmp/repo with spaces' -c core.fsmonitor=false log --all --oneline | head -30 && git -C /tmp/repo -c core.fsmonitor=false log --oneline -G'pattern' -- api
+rewrite	git -C /tmp -C repo ls-files '*lock*'	git -C /tmp -C repo -c core.fsmonitor=false ls-files -- '*lock*'
+deny	git -C
+deny	git -C /tmp
+deny	git -C '' status
+deny	git -C "$REPO" status
+deny	git -C /tmp/* status
+deny	git -C /tmp/{one,two} status
+deny	git -C /tmp -c core.pager=sh log
+deny	git -C /tmp push
+deny	git -C /tmp log --ext-diff
+deny	git -C /tmp ls-files --recurse-submodules
+deny	git -C /tmp ls-remote origin HEAD
 deny	git grep --textconv pattern
 deny	git grep --open-files-in-pager pattern
 deny	git grep --open-files-in-pager=less pattern
@@ -185,8 +212,8 @@ deny	ls | tee out | rm
 allow	ls | tee out
 allow	tee out
 
-# 'sed' must be explicitly sandboxed wherever it appears. An un-sandboxed sed is
-# rejected with advice rather than a bare fall-through.
+# 'sed' is automatically rewritten to include --sandbox when missing, and
+# in-place edit flags (-i / --in-place) are denied.
 allow	sed --sandbox -n 1p f
 allow	ls | sed --sandbox s/a/b/
 
@@ -296,13 +323,20 @@ rewrite	strings -t x -n 4 ./program | rg 'socket'; objdump -d ./program | rg 'ca
 allow	sed --sandbox -n 1p f > out
 allow	sed -n --sandbox 1p f
 allow	sed -e 's/a/b/' --sandbox f
-explain	sed -i s/a/b/ f
-explain	sed w out f
-explain	sed -n 1p f
-explain	ls | sed s/a/b/
-explain	sed -- --sandbox f
-explain	sed 's/a/b/' --sandbox
-explain	sed -e --sandbox f
+deny	sed
+deny	sed -i s/a/b/ f
+deny	sed -i.bak s/a/b/ f
+deny	sed -ni s/a/b/ f
+deny	sed --in-place s/a/b/ f
+deny	sed --in-place=.bak s/a/b/ f
+deny	sed --sandbox -i s/a/b/ f
+rewrite	sed w out f	sed --sandbox w out f
+rewrite	sed -n 1p f	sed --sandbox -n 1p f
+rewrite	ls | sed s/a/b/	ls | sed --sandbox s/a/b/
+rewrite	sed -- --sandbox f	sed --sandbox -- --sandbox f
+rewrite	sed 's/a/b/' --sandbox	sed --sandbox 's/a/b/' --sandbox
+rewrite	sed -e --sandbox f	sed --sandbox -e --sandbox f
+rewrite	sed -ei 's/a/b/' f	sed --sandbox -ei 's/a/b/' f
 
 # File descriptor duplication is permitted, but only in the '<digit>>&<digit>'
 # form and only where it cannot mask a real redirect or a backgrounding '&'.
@@ -341,7 +375,7 @@ allow	ls >/dev/null
 allow	ls &>/dev/null
 allow	ls 2>>/dev/null
 allow	ls 2>/tmp/out
-explain	sed -n 1p f 2>/dev/null
+rewrite	sed -n 1p f 2>/dev/null	sed --sandbox -n 1p f 2>/dev/null
 deny	2>/dev/null ls
 deny	rm -rf / 2>/dev/null
 deny	ls | xargs rm 2>/dev/null
@@ -408,6 +442,56 @@ deny	[[ 1 == 1 ]]
 deny	while true; do ls; done
 deny	for f in *; do ls; done
 deny	if true; then ls; fi
+
+# Static 'for ... in <literals>; do ...; done' loops are unrolled and validated
+# per item; dynamic, globbed, shadowed, or unsafe loops are rejected.
+allow	for n in 101 102; do echo "PR $n"; done
+allow	for n in 101 102; do echo "PR ${n}"; done
+allow	for n in 101 102; do echo $n; done
+allow	for a in foo bar; do for b in 1 2; do echo "$a-$b"; done; done
+rewrite	for n in 101 102; do echo "PR $n" | sed -n '1,10p'; done	for n in 101 102; do echo "PR $n" | sed --sandbox -n '1,10p'; done
+rewrite	for d in repo1 repo2; do git -C "$d" status; done	for d in repo1 repo2; do git -C "$d" -c core.fsmonitor=false status; done
+deny	for f in *; do ls; done
+deny	for f in a*; do echo "$f"; done
+deny	for f in "a b"; do echo "$f"; done
+deny	for f in ""; do echo "$f"; done
+deny	for f; do echo "$f"; done
+deny	for ((i=0; i<3; i++)); do echo hi; done
+deny	select f in a b; do echo "$f"; done
+deny	for f in a b; { echo "$f"; }
+deny	for n in a b; do for n in c d; do echo "$n"; done; done
+deny	for x in -delete; do find . "$x"; done
+deny	for x in ls rm; do "$x" /; done
+deny	for n in 1 2; do echo "${n:-default}"; done
+deny	for n in 1 2; do echo "$other"; done
+deny	for n in 1 2; do echo "$n"; done; echo "$n"
+
+# Read-only 'gh api' GET requests against relative REST paths are allowed.
+allow	gh api repos/example-org/example-repo/pulls/103/files?per_page=100
+allow	gh api "repos/example-org/example-repo/pulls/103/files?per_page=100" --jq '.[] | .filename'
+allow	gh api -X GET /repos/example-org/example-repo/pulls/103 --paginate --slurp -q '.[]'
+allow	gh api --method=GET -H "Accept: application/vnd.github+json" repos/example-org/example-repo/issues
+allow	gh api --include --cache 1h repos/example-org/example-repo/releases
+deny	gh
+deny	gh pr list
+deny	gh api
+deny	gh api -X POST repos/o/r/issues
+deny	gh api --method=DELETE repos/o/r/issues/1
+deny	gh api repos/o/r/issues -f title=hi
+deny	gh api repos/o/r/issues -F body=hi
+deny	gh api repos/o/r/issues --field title=hi
+deny	gh api repos/o/r/issues --raw-field title=hi
+deny	gh api repos/o/r/issues --input body.json
+deny	gh api --hostname evil.example repos/o/r
+deny	gh api https://api.github.com/repos/o/r
+deny	gh api //evil.example/repos/o/r
+deny	gh api graphql
+deny	gh api /graphql
+deny	gh api repos/o/r/../other
+deny	gh api repos/o/r extra
+
+# Full combined loop + gh api + sed rewrite + grep pipeline.
+rewrite	for n in 101 102; do echo "########## PR $n"; gh api "repos/example-org/example-repo/pulls/$n/files?per_page=100" --jq '.[] | "\n" + .filename + "\n" + (.patch // "BIG/NO PATCH")' | sed -n '1,140p'; done; echo "########## PR 103 files+patch summary"; gh api "repos/example-org/example-repo/pulls/103/files?per_page=100" --jq '.[] | "--- " + .filename + "\n" + (.patch // "BIG")' | grep -nE '^(---|@@)'	for n in 101 102; do echo "########## PR $n"; gh api "repos/example-org/example-repo/pulls/$n/files?per_page=100" --jq '.[] | "\n" + .filename + "\n" + (.patch // "BIG/NO PATCH")' | sed --sandbox -n '1,140p'; done; echo "########## PR 103 files+patch summary"; gh api "repos/example-org/example-repo/pulls/103/files?per_page=100" --jq '.[] | "--- " + .filename + "\n" + (.patch // "BIG")' | grep -nE '^(---|@@)'
 
 # Empty and whitespace-only commands are never auto-approved.
 deny	

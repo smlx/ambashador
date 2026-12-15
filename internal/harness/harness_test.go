@@ -57,7 +57,11 @@ func TestCrushResponses(t *testing.T) {
 		{"false || unknown", `{}`},
 		{
 			"sed -n p",
-			`{"context":"Use the --sandbox flag when calling \"sed\": \"sed --sandbox ...\""}`,
+			`{"decision":"allow","updated_input":{"command":"sed --sandbox -n p"}}`,
+		},
+		{
+			"sed -i s/a/b/ f",
+			`{}`,
 		},
 		{
 			"git ls-files",

@@ -18,11 +18,7 @@ func TestClaudeResponses(t *testing.T) {
 		{"pwd", claudeAllow},
 		{"go test ./...", `{}`},
 		{"false || unknown", `{}`},
-		{
-			"sed -n p",
-			`{"hookSpecificOutput":{"hookEventName":"PreToolUse",` +
-				`"additionalContext":"Use the --sandbox flag when calling \"sed\": \"sed --sandbox ...\""}}`,
-		},
+		{"sed -i s/a/b/ f", `{}`},
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			input := strings.Replace(claudeInput, "pwd", test.command, 1)
@@ -63,6 +59,7 @@ func TestClaudeRewrites(t *testing.T) {
 	}{
 		{"git ls-files", "git -c core.fsmonitor=false ls-files"},
 		{"tar -tzf local.tar.gz", "TAR_OPTIONS='' tar -tzf local.tar.gz"},
+		{"sed -n p", "sed --sandbox -n p"},
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			input := strings.Replace(claudeInput, "pwd", test.command, 1)
