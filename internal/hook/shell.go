@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"maps"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -21,7 +22,7 @@ func Validate(cmd string) Decision {
 		return Prompt("")
 	}
 	for _, stmt := range file.Stmts {
-		dec := checkStmt(stmt)
+		dec := checkStmt(stmt, nil)
 		if !dec.IsAllowed() {
 			return dec
 		}
@@ -44,17 +45,46 @@ func rewriteCommand(cmd string, file *syntax.File) string {
 		result.WriteString(text)
 		previous = offset
 	}
-	syntax.Walk(file, func(node syntax.Node) bool {
-		call, ok := node.(*syntax.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		name, _ := extractStaticWord(call.Args[0])
-		if spec, ok := commandSpecs[name]; ok && spec.rewrite != nil {
-			spec.rewrite(call, insert)
-		}
-		return false
-	})
+	var walk func(node syntax.Node, env map[string]string)
+	walk = func(node syntax.Node, env map[string]string) {
+		syntax.Walk(node, func(n syntax.Node) bool {
+			switch cur := n.(type) {
+			case *syntax.ForClause:
+				if cur == node {
+					return true
+				}
+				iter, ok := cur.Loop.(*syntax.WordIter)
+				if !ok || iter.Name == nil || len(iter.Items) == 0 {
+					return false
+				}
+				val, ok := extractStaticWord(iter.Items[0], env)
+				if !ok {
+					return false
+				}
+				nextEnv := maps.Clone(env)
+				if nextEnv == nil {
+					nextEnv = map[string]string{}
+				}
+				nextEnv[iter.Name.Value] = val
+				for _, stmt := range cur.Do {
+					walk(stmt, nextEnv)
+				}
+				return false
+			case *syntax.CallExpr:
+				if len(cur.Args) == 0 {
+					return false
+				}
+				name, _ := extractStaticWord(cur.Args[0], nil)
+				if spec, ok := commandSpecs[name]; ok && spec.rewrite != nil {
+					spec.rewrite(cur, env, insert)
+				}
+				return false
+			default:
+				return true
+			}
+		})
+	}
+	walk(file, nil)
 	if result.Len() == 0 {
 		return cmd
 	}
@@ -64,21 +94,21 @@ func rewriteCommand(cmd string, file *syntax.File) string {
 
 // checkStmt validates a top-level shell statement and delegates execution
 // inspection to command handlers.
-func checkStmt(stmt *syntax.Stmt) Decision {
-	if !isStmtValid(stmt) || stmt.Cmd == nil {
+func checkStmt(stmt *syntax.Stmt, env map[string]string) Decision {
+	if !isStmtValid(stmt, env) || stmt.Cmd == nil {
 		return Prompt("")
 	}
-	return checkCommand(stmt.Cmd)
+	return checkCommand(stmt.Cmd, env)
 }
 
 // isStmtValid verifies statement-level constraints such as absence of
 // background execution, coprocesses, negation, and invalid redirection
 // placement.
-func isStmtValid(stmt *syntax.Stmt) bool {
+func isStmtValid(stmt *syntax.Stmt, env map[string]string) bool {
 	if stmt == nil || stmt.Background || stmt.Coprocess || stmt.Negated {
 		return false
 	}
-	if !checkRedirects(stmt.Redirs) {
+	if !checkRedirects(stmt.Redirs, env) {
 		return false
 	}
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
@@ -88,33 +118,80 @@ func isStmtValid(stmt *syntax.Stmt) bool {
 }
 
 // checkCommand dispatches evaluation based on the AST command node type.
-func checkCommand(cmd syntax.Command) Decision {
+func checkCommand(cmd syntax.Command, env map[string]string) Decision {
 	switch c := cmd.(type) {
 	case *syntax.CallExpr:
-		return checkCall(c, false)
+		return checkCall(c, false, env)
 	case *syntax.BinaryCmd:
-		return checkBinaryCmd(c)
+		return checkBinaryCmd(c, env)
+	case *syntax.ForClause:
+		return checkForClause(c, env)
 	default:
 		return Prompt("")
 	}
 }
 
+// checkForClause validates a static `for <name> in <items>; do ...; done`
+// loop by unrolling the loop body against each concrete literal item binding.
+func checkForClause(fc *syntax.ForClause, env map[string]string) Decision {
+	if fc.Select || fc.Braces || len(fc.Do) == 0 {
+		return Prompt("")
+	}
+	iter, ok := fc.Loop.(*syntax.WordIter)
+	if !ok || iter.Name == nil || !iter.InPos.IsValid() || len(iter.Items) == 0 {
+		return Prompt("")
+	}
+	name := iter.Name.Value
+	if _, exists := env[name]; exists {
+		return Prompt("")
+	}
+	items := make([]string, 0, len(iter.Items))
+	for _, word := range iter.Items {
+		val, ok := extractStaticWord(word, env)
+		if !ok || !isSafeLoopItem(val) {
+			return Prompt("")
+		}
+		items = append(items, val)
+	}
+	nextEnv := maps.Clone(env)
+	if nextEnv == nil {
+		nextEnv = map[string]string{}
+	}
+	for _, val := range items {
+		nextEnv[name] = val
+		for _, stmt := range fc.Do {
+			dec := checkStmt(stmt, nextEnv)
+			if !dec.IsAllowed() {
+				return dec
+			}
+		}
+	}
+	return Allow()
+}
+
+// isSafeLoopItem reports whether a loop item is a non-empty literal without
+// whitespace or glob metacharacters that would cause word splitting or pathname
+// expansion when referenced unquoted.
+func isSafeLoopItem(val string) bool {
+	return val != "" && !strings.ContainsAny(val, " \t\r\n*?[]{}~\\")
+}
+
 // checkBinaryCmd inspects binary operators, handling conditional chains
 // (AND/OR) and pipelines.
-func checkBinaryCmd(b *syntax.BinaryCmd) Decision {
+func checkBinaryCmd(b *syntax.BinaryCmd, env map[string]string) Decision {
 	switch b.Op {
 	case syntax.AndStmt, syntax.OrStmt:
-		dec := checkStmt(b.X)
+		dec := checkStmt(b.X, env)
 		if !dec.IsAllowed() {
 			return dec
 		}
-		return checkStmt(b.Y)
+		return checkStmt(b.Y, env)
 	case syntax.Pipe:
 		calls, ok := flattenPipeline(b)
 		if !ok {
 			return Prompt("")
 		}
-		return checkPipeline(calls)
+		return checkPipeline(calls, env)
 	default:
 		return Prompt("")
 	}
@@ -155,16 +232,16 @@ func collectPipeStages(
 
 // checkPipeline validates every stage of a pipeline against the appropriate
 // initial-command or downstream-filter allowlist.
-func checkPipeline(stages []*syntax.Stmt) Decision {
+func checkPipeline(stages []*syntax.Stmt, env map[string]string) Decision {
 	if len(stages) == 0 {
 		return Allow()
 	}
 	for i, stage := range stages {
-		if !isStmtValid(stage) {
+		if !isStmtValid(stage, env) {
 			return Prompt("")
 		}
 		if stage.Cmd == nil {
-			if !isDiscardOnlyStage(stage.Redirs) {
+			if !isDiscardOnlyStage(stage.Redirs, env) {
 				return Prompt("")
 			}
 			continue
@@ -173,7 +250,7 @@ func checkPipeline(stages []*syntax.Stmt) Decision {
 		if !ok {
 			return Prompt("")
 		}
-		dec := checkCall(call, i > 0)
+		dec := checkCall(call, i > 0, env)
 		if !dec.IsAllowed() {
 			return dec
 		}
@@ -182,11 +259,15 @@ func checkPipeline(stages []*syntax.Stmt) Decision {
 }
 
 // checkCall inspects an individual command invocation against commandSpecs.
-func checkCall(call *syntax.CallExpr, filterOnly bool) Decision {
+func checkCall(
+	call *syntax.CallExpr,
+	filterOnly bool,
+	env map[string]string,
+) Decision {
 	if len(call.Assigns) > 0 || len(call.Args) == 0 {
 		return Prompt("")
 	}
-	cmdName, ok := extractStaticWord(call.Args[0])
+	cmdName, ok := extractStaticWord(call.Args[0], nil)
 	if !ok {
 		return Prompt("")
 	}
@@ -195,14 +276,14 @@ func checkCall(call *syntax.CallExpr, filterOnly bool) Decision {
 		return Prompt("")
 	}
 	if spec.rawCall && spec.validate != nil {
-		return spec.validate(call, nil)
+		return spec.validate(call, nil, env)
 	}
-	words, ok := extractStaticWords(call.Args)
+	words, ok := extractStaticWords(call.Args, env)
 	if !ok {
 		return Prompt("")
 	}
 	if spec.validate != nil {
-		return spec.validate(call, words)
+		return spec.validate(call, words, env)
 	}
 	if spec.flags != nil {
 		return spec.flags.validate(words[1:])
@@ -212,9 +293,9 @@ func checkCall(call *syntax.CallExpr, filterOnly bool) Decision {
 
 // checkRedirects ensures all file redirections on a statement conform to
 // allowed operations and safe static targets.
-func checkRedirects(redirs []*syntax.Redirect) bool {
+func checkRedirects(redirs []*syntax.Redirect, env map[string]string) bool {
 	for _, r := range redirs {
-		if !isAllowedRedirect(r) {
+		if !isAllowedRedirect(r, env) {
 			return false
 		}
 	}
@@ -237,12 +318,15 @@ func checkRedirectsAfterCmd(
 
 // isDiscardOnlyStage checks if a commandless pipeline stage consists solely of
 // standard output/error discard redirections.
-func isDiscardOnlyStage(redirs []*syntax.Redirect) bool {
+func isDiscardOnlyStage(
+	redirs []*syntax.Redirect,
+	env map[string]string,
+) bool {
 	if len(redirs) == 0 {
 		return false
 	}
 	for _, r := range redirs {
-		if !isAllowedRedirect(r) {
+		if !isAllowedRedirect(r, env) {
 			return false
 		}
 		switch r.Op {
@@ -262,14 +346,14 @@ func isSingleDigit(s string) bool {
 
 // isAllowedRedirect evaluates whether a redirection operator and its target
 // descriptor or path meet security criteria without arbitrary expansions.
-func isAllowedRedirect(r *syntax.Redirect) bool {
+func isAllowedRedirect(r *syntax.Redirect, env map[string]string) bool {
 	if r == nil {
 		return true
 	}
 	if r.N != nil && !isSingleDigit(r.N.Value) {
 		return false
 	}
-	target, ok := extractStaticWord(r.Word)
+	target, ok := extractStaticWord(r.Word, env)
 	if !ok || target == "" {
 		return false
 	}
@@ -338,9 +422,26 @@ func unescapeDblQuotedLit(v string) string {
 	return b.String()
 }
 
-// extractStaticWord extracts literal text from a word node, rejecting
-// expansions, variable interpolations, or dynamic shell constructs.
-func extractStaticWord(w *syntax.Word) (string, bool) {
+// resolveLoopParam resolves a simple parameter expansion ($name or ${name}
+// without modifiers, slicing, indexing, or indirection) against env.
+func resolveLoopParam(pe *syntax.ParamExp, env map[string]string) (string, bool) {
+	if len(env) == 0 || pe == nil || pe.Param == nil {
+		return "", false
+	}
+	if pe.Flags != nil || pe.Excl || pe.Length || pe.Width || pe.IsSet ||
+		pe.Split != 0 || pe.GlobSubst != 0 || pe.RcExpand != 0 ||
+		pe.NestedParam != nil || pe.Index != nil || len(pe.Modifiers) > 0 ||
+		pe.Slice != nil || pe.Repl != nil || pe.Names != 0 || pe.Exp != nil {
+		return "", false
+	}
+	val, ok := env[pe.Param.Value]
+	return val, ok
+}
+
+// extractStaticWord extracts literal text from a word node, resolving simple
+// parameter expansions bound in env and rejecting all other dynamic shell
+// constructs.
+func extractStaticWord(w *syntax.Word, env map[string]string) (string, bool) {
 	if w == nil {
 		return "", true
 	}
@@ -366,10 +467,22 @@ func extractStaticWord(w *syntax.Word) (string, bool) {
 				switch d := dp.(type) {
 				case *syntax.Lit:
 					b.WriteString(unescapeDblQuotedLit(d.Value))
+				case *syntax.ParamExp:
+					val, ok := resolveLoopParam(d, env)
+					if !ok {
+						return "", false
+					}
+					b.WriteString(val)
 				default:
 					return "", false
 				}
 			}
+		case *syntax.ParamExp:
+			val, ok := resolveLoopParam(p, env)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(val)
 		default:
 			return "", false
 		}
@@ -378,11 +491,14 @@ func extractStaticWord(w *syntax.Word) (string, bool) {
 }
 
 // extractStaticWords converts a slice of AST words into literal strings,
-// returning false if any word contains dynamic shell constructs.
-func extractStaticWords(args []*syntax.Word) ([]string, bool) {
+// returning false if any word contains dynamic shell constructs outside env.
+func extractStaticWords(
+	args []*syntax.Word,
+	env map[string]string,
+) ([]string, bool) {
 	words := make([]string, 0, len(args))
 	for _, w := range args {
-		lit, ok := extractStaticWord(w)
+		lit, ok := extractStaticWord(w, env)
 		if !ok {
 			return nil, false
 		}

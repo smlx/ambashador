@@ -80,7 +80,16 @@ user info, option flags, or wildcard patterns, with optional literal refs. Git
 approval assumes trusted configuration in the selected repository, including
 `.git/config` and any files it includes.
 
+Static `for <var> in <items>; do ...; done` loops over literal items without
+whitespace or glob metacharacters are unrolled and validated per item, allowing
+simple `$var` / `${var}` references inside the loop body. Read-only `gh api`
+`GET` requests against relative REST paths are auto-approved (using the local
+`gh` authentication token, which may have read access to private repositories);
+mutation flags, `--hostname`, full URLs, `graphql`, and `..` path segments are
+rejected.
+
 Some commands are rewritten to limit side effects, such as ignoring tar's
-environment defaults or disabling separate debug-file lookup. Git rewrites
-disable the filesystem monitor, not other Git helpers, and require Git 2.36 or
-later.
+environment defaults, disabling separate debug-file lookup, or inserting
+`--sandbox` into `sed` invocations (which requires GNU `sed`; in-place `-i` /
+`--in-place` edits are rejected). Git rewrites disable the filesystem monitor,
+not other Git helpers, and require Git 2.36 or later.
